@@ -37,7 +37,15 @@ claim I did it all alone.
 - Python's **`datetime.weekday()`** semantics (`6` = Sunday) — the crux of Issue #1.
 
 ### Where I had to verify, and where the AI was incomplete or wrong
-This is the important part — the AI was not right by default:
+This is the important part — the AI was not right by default. At one point I explicitly
+**asked the AI to list its own assumptions** before I trusted its analysis, and it surfaced
+several load-bearing ones: that the code's **docstrings equalled the intended spec**, that it
+**had not actually read the test suite yet** (only the service files), that its "every route
+delegates to a service" pattern was an over-generalization, that the already-cloned repo was
+the intended submission target, and that using `python3`/`.venv` was an acceptable substitute
+for the exact setup commands. Forcing it to name these — then having it read the tests to
+resolve the load-bearing ones — is what turned assumed bugs into confirmed ones (and cleared
+#3). The specific corrections that followed:
 
 1. **Its static reading of the search bug (#3) was wrong.** From reading the
    `outerjoin(song_tags)`, the AI confidently predicted search would return duplicate rows
