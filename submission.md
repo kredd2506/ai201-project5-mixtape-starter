@@ -222,3 +222,40 @@ increment" for every day of the week. I did not touch the same-day (`== 0`) or g
 covering **both sides of the boundary** — consecutive-day increment (now including Sunday),
 same-day no-double-count, and skipped-day-still-resets. The full suite went from 3 failed to
 2 failed, with the remaining 2 failures belonging to the untouched Issue #5.
+
+### Issue #5 — "The last song in a playlist never shows up"
+
+**How I reproduced it.** Against the real seeded database I queried the `playlist_entries`
+join table directly to get each playlist's true song count, then compared it to
+`get_playlist_songs(playlist_id)`. All three seeded playlists had 7 entries but the function
+returned 6 — consistently one short. The two existing tests
+(`test_playlist_returns_all_songs`, expecting 5 but getting 4, and
+`test_playlist_returns_songs_in_order`) failed with the same off-by-one, confirming it
+wasn't specific to the seed data.
+
+**How I found the root cause.** Starting from the route in `routes/playlists.py`
+(`GET /<id>/songs` → `get_songs()`), I followed the single call it makes into
+`services/playlist_service.py::get_playlist_songs()`. I read the function line by line. The
+SQL query is correct — it joins `playlist_entries`, filters by `playlist_id`, and orders by
+`position` ascending, so `songs` is the complete, correctly ordered list. The bug had to be
+after the query. The return statement was
+`return [song.to_dict() for song in songs[:-1]]`. The `[:-1]` slice was the moment of
+certainty: it means "every element except the last," so the query fetching all N songs was
+immediately truncated to N-1. The function's own docstring says it "returns all songs in the
+playlist," so the code directly contradicted its stated contract.
+
+**The root cause.** The list comprehension sliced the result with `songs[:-1]`, which drops
+the final element of the list. Because the songs were ordered by ascending `position`, the
+dropped element was always the song with the highest position — i.e. the last song in the
+playlist. For a playlist of N songs the endpoint returned N-1; for a 1-song playlist it
+returned an empty list. Nothing raised an error, so the response looked internally
+consistent (its `count` matched the truncated list) while silently omitting a song.
+
+**My fix and side-effect check.** I removed the slice, changing the return to
+`return [song.to_dict() for song in songs]`. This is the minimal change — the query was
+already correct, so only the erroneous truncation needed removing. Side-effect check across
+**both sides of the boundary**: the empty-playlist case (`test_empty_playlist_returns_empty_list`)
+still returns `[]` without error (previously `[][:-1]` also produced `[]`, so that path was
+unaffected); a **1-song** playlist now correctly returns that one song (it returned `[]`
+before the fix); and the full 5-song playlist returns all 5 in `position` order. The entire
+test suite passes 13/13.
