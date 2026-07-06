@@ -259,3 +259,60 @@ still returns `[]` without error (previously `[][:-1]` also produced `[]`, so th
 unaffected); a **1-song** playlist now correctly returns that one song (it returned `[]`
 before the fix); and the full 5-song playlist returns all 5 in `position` order. The entire
 test suite passes 13/13.
+
+### Issue #4 — "I got notified when a friend added my song to a playlist but not when they rated it"
+
+**How I reproduced it.** In an isolated in-memory DB I created a `sharer` and a `friend`, and
+a `song` with `shared_by = sharer`. I called `rate_song(friend.id, song.id, 5)` and then
+`get_notifications(sharer.id)` — the sharer had **0** notifications. As a control on the same
+data I exercised the playlist path (`add_to_playlist` with the song already in the playlist,
+to isolate just the notify step), and the sharer's notification count went `0 → 1`. That
+side-by-side confirmed the playlist path notifies and the rating path does not.
+
+> Repro aside: my first attempt to run `add_to_playlist` on a *fresh* song crashed with
+> `NOT NULL constraint failed: playlist_entries.position`, because that function uses
+> `playlist.songs.append(song)` which doesn't populate the join table's `position`/`added_by`
+> columns. That is a **separate latent bug** (noted below), not issue #4; I worked around it
+> in the repro by pre-inserting the join row with a position.
+
+**How I found the root cause.** The issue names `notification_service.py`. Rather than start
+from the rating route, I read the two sibling functions in that file that represent "friend
+interacts with your song": `add_to_playlist()` and `rate_song()`. `add_to_playlist()` ends
+with a `create_notification(...)` call guarded by `if song.shared_by != added_by_user_id`.
+I then read `rate_song()` end to end: it validates the score, loads the song and rater,
+upserts the `Rating`, commits, and returns — with **no call to `create_notification`
+anywhere**. The certainty came from that direct comparison: the notify step wasn't
+mis-conditioned or mis-targeted, it was entirely absent from `rate_song`, while its sibling
+had it.
+
+**The root cause.** `rate_song()` only persisted the `Rating` row; it never created a
+`Notification` for the song's sharer. Unlike `add_to_playlist()` — which notifies
+`song.shared_by` after mutating state — `rate_song()` had no notification logic at all, so
+rating a song was silent. The two features were meant to be parallel ("a friend interacted
+with your shared song → you get notified"), but only one half was implemented.
+
+**My fix and side-effect check.** After the `db.session.commit()` that saves the rating, I
+added a `create_notification(user_id=song.shared_by, notification_type="song_rated", body=…)`
+call, guarded by `if song.shared_by != user_id` so a user rating their own shared song is not
+notified — exactly mirroring the guard `add_to_playlist()` uses. The function still returns
+the `Rating` object, so the existing `POST /songs/<id>/rate` response is unchanged. I added
+`tests/test_notifications.py` with two cases: rating a friend's song creates exactly one
+`song_rated` notification for the sharer (red before the fix, green after), and rating your
+*own* song creates none (verifies the guard). Regression check: the full suite passes 15/15
+(13 prior + 2 new); the score-validation and upsert branches of `rate_song` were left
+untouched.
+
+---
+
+## Additional bug noticed (not one of my three fixes)
+
+While reproducing issue #4 I found a genuine defect in `add_to_playlist()`
+(`services/notification_service.py`): it adds songs via the relationship
+`playlist.songs.append(song)`, which inserts a `playlist_entries` row **without** the
+`position` or `added_by` values. Because both columns are `NOT NULL`, adding a song that
+isn't already in the playlist raises `IntegrityError: NOT NULL constraint failed:
+playlist_entries.position` — so `POST /playlists/<id>/songs` would 500 for any genuinely new
+song. This is outside the five tracked issues and outside my three chosen fixes, so I left it
+unchanged, but it is worth a follow-up: the insert should go through an explicit
+`playlist_entries.insert()` with a computed `position` (e.g. current max + 1) and `added_by`,
+the way `seed_data.py` and the tests populate the table.
