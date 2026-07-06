@@ -137,11 +137,14 @@ event log**, not stored state.
 
 ## 3. Patterns I noticed in how the app is organized
 
-1. **Strict three-layer separation: routes → services → models.** Every route delegates
-   immediately to exactly one service function. Routes own `request`/`jsonify` and never
-   touch `db` for logic; services own all queries and every `commit()` and never touch
-   Flask's request/response objects; models are pure data + `to_dict()`. Corollary for
-   debugging: business bugs live in `services/`, not in the thin routes.
+1. **Three-layer separation: routes → services → models.** Almost every route delegates
+   immediately to a single service function: routes own `request`/`jsonify`, services own
+   all queries and every `commit()` and never touch Flask's request/response objects, and
+   models are pure data + `to_dict()`. (The one exception is `get_user` in
+   `routes/users.py`, which does a trivial `db.session.get(User, ...)` inline rather than
+   through a service — so the convention is dominant but not absolute.) Corollary for
+   debugging: business bugs live in `services/`, not in the thin routes — which is exactly
+   where all three bugs I fixed turned out to be.
 
 2. **Errors flow via `ValueError`, translated at the boundary.** Services `raise
    ValueError("… not found")`; routes catch it and map to `404` (reads) or `400` (writes).
@@ -316,3 +319,60 @@ song. This is outside the five tracked issues and outside my three chosen fixes,
 unchanged, but it is worth a follow-up: the insert should go through an explicit
 `playlist_entries.insert()` with a computed `position` (e.g. current max + 1) and `added_by`,
 the way `seed_data.py` and the tests populate the table.
+
+---
+
+## AI Usage
+
+I used an AI assistant (Claude) throughout this project. Below is specifically how it was
+used during **codebase navigation and debugging**, not only for writing code.
+
+### Navigation — building a mental model before touching anything
+- **Explaining code I had already located.** Before editing `streak_service.py` I had the
+  AI walk through the module function-by-function (what `record_listening_event`,
+  `update_listening_streak`, and `get_streak` each do and how they connect). I did the same
+  for `get_playlist_songs`. This was the reliable use of AI — explaining code I had already
+  opened and pointed it at, not asking it to find bugs blind.
+- **Mapping the layers and tracing a data flow.** I asked it to map the `services/` layer
+  and trace "how a song gets into a feed," which established the routes → services → models
+  structure. That mental model is what let me jump straight to the right service file for
+  each issue instead of reading the whole repo. (I also had it write the codebase map in
+  section 1–3 of this doc.)
+- **Locating files** with directory listings and `find`/`grep` rather than guessing paths.
+
+### Debugging — reproduce first, verify diagnoses by reading
+- **Establishing a red baseline.** I ran `pytest tests/` up front. This confirmed which
+  issues had failing tests (#1, #5) and surfaced a non-obvious fact: **#3's test already
+  passes**, because the legacy `db.session.query()` API auto-dedups entity rows. That
+  finding directly changed which three bugs I chose.
+- **Writing isolated reproduction scripts.** For each bug I reproduced the reported
+  behavior before writing any fix. I used in-memory SQLite databases with controlled inputs
+  for #1 (fixed Saturday/Sunday `datetime`s so I controlled the weekday) and #4 (a sharer +
+  a friend), and read-only queries against the real seeded DB for #5 (comparing the
+  `playlist_entries` row count to what `get_playlist_songs` returned). I also queried the
+  seed data directly to get real user/song/playlist IDs.
+- **Tracing symptom → root cause by reading the call chain**, then using AI to explain the
+  suspect code — but confirming the diagnosis myself by reading the function and re-running
+  the reproduction. A useful move here was asking the AI to compare two *sibling* functions
+  (`add_to_playlist` vs `rate_song`) to spot the structural difference; that made the
+  missing `create_notification` call in #4 obvious. I treated AI explanations as leads to
+  verify, not conclusions — consistent with the guidance that AI is unreliable at
+  diagnosing bugs without full context.
+- **Regression checking.** After each fix I re-ran the boundary cases on both sides
+  (e.g. empty vs. full playlist; consecutive vs. skipped day) and the full suite, and wrote
+  the RCA entry while the fix was fresh.
+
+### Guardrails and corrections
+- I kept the AI honest about its **assumptions**: it initially treated docstrings as the
+  spec, so I reconciled its claims against the actual tests before trusting them.
+- The AI at one point **overstated a pattern** ("every route delegates to a service"); I
+  had it verify against the code and we corrected it — `get_user` queries the DB inline.
+  This is noted in section 3.
+- A **latent bug** (the `add_to_playlist` `position` `NOT NULL` crash) was found *because*
+  a reproduction script actually executed the code path, not from static reading — a good
+  argument for running code during debugging rather than reasoning about it alone.
+
+### What AI generated vs. what I directed
+AI generated the reproduction scripts, the new `tests/test_notifications.py`, this document,
+and the one-line-per-bug fix edits. I directed the investigation: which bugs to pursue, what
+"root cause" meant for each, and whether each diagnosis actually held up when the code ran.
