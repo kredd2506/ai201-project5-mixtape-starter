@@ -10,6 +10,66 @@ are listening to. It's a Flask app backed by SQLite via SQLAlchemy.
 
 ---
 
+## AI Usage
+
+I built this project in collaboration with an AI assistant (Claude Code). This is an honest
+account of that collaboration — what I delegated, what genuinely helped, and the specific
+places the AI was incomplete, wrong, or had to be checked. The goal is transparency, not to
+claim I did it all alone.
+
+### What I asked it to explain, trace, and summarize
+- **Explain code I had already opened.** I pointed it at `services/streak_service.py` and
+  had it walk through each function (`record_listening_event`, `update_listening_streak`,
+  `get_streak`) and how they connect; I did the same for `get_playlist_songs`. This was the
+  reliable use — explaining code I'd already located, not asking it to hunt for bugs blind.
+- **Trace data flows.** I asked "how does a song get into a user's feed?" and "how does
+  sharing a song trigger a notification?" It traced the route → service → model chain, which
+  is how I learned the feed is *derived* from listening events rather than written to.
+- **Summarize the architecture.** It produced the codebase map (sections 1–3 below) after
+  reading every source file.
+- **Compare two sibling functions.** Asking it to diff `add_to_playlist` vs `rate_song`
+  structurally is what made the missing notification in Issue #4 obvious.
+
+### What it helped me understand
+- The **routes → services → models** layering, which let me jump straight to the right
+  service file for each issue instead of reading the whole repo.
+- That **listening events are an append-only log** and feeds/streaks are computed from it.
+- Python's **`datetime.weekday()`** semantics (`6` = Sunday) — the crux of Issue #1.
+
+### Where I had to verify, and where the AI was incomplete or wrong
+This is the important part — the AI was not right by default:
+
+1. **Its static reading of the search bug (#3) was wrong.** From reading the
+   `outerjoin(song_tags)`, the AI confidently predicted search would return duplicate rows
+   for multi-tag songs. When I actually ran `pytest`, that test **passed** — the legacy
+   `db.session.query()` API auto-deduplicates entity rows by primary key, so the join
+   fan-out never surfaces. *Running the code disproved a confident static diagnosis*, and
+   that's precisely why I dropped #3 and chose #4 instead.
+2. **Its first reproduction script for #4 crashed.** The AI's initial repro tried to add a
+   *fresh* song via `add_to_playlist`, which threw `NOT NULL constraint failed:
+   playlist_entries.position`. It hadn't anticipated that path. Debugging that crash
+   uncovered a *separate latent bug* (documented at the end) — but the point stands: the
+   first AI-written reproduction didn't work and had to be fixed.
+3. **It overstated an architectural pattern.** The AI's first draft of the codebase map
+   claimed "every route delegates to a service." Reading the code myself, I found `get_user`
+   in `routes/users.py` queries the DB inline. I had the claim corrected (see section 3).
+4. **It treated docstrings as the spec.** Early on it labeled things "bugs" purely from
+   docstring-vs-code mismatches. I made it reconcile against the actual test suite before
+   trusting those calls — the tests, not the prose, are ground truth.
+5. **I imposed the debugging discipline, not the AI.** Left to its own pace it batched all
+   three reproductions together; the "reproduce one bug fully before starting the next"
+   workflow was a constraint I applied, and it produced more accurate, fresher docs.
+
+### Division of labor
+The AI generated the reproduction scripts, `tests/test_notifications.py`, this document, and
+the small per-bug fix edits. I directed which bugs to pursue, defined what "root cause" had
+to mean for each, and verified every diagnosis by reading the code and re-running the
+reproduction before accepting it. The pattern that consistently worked: **AI explains code
+I've found → I verify by reading and running → then fix.** Asking it to diagnose *before*
+I'd read the relevant code reliably produced plausible-but-unverified answers.
+
+---
+
 ## 1. The main files and what each one does
 
 ### `app.py` — application factory + DB handle
@@ -319,60 +379,3 @@ song. This is outside the five tracked issues and outside my three chosen fixes,
 unchanged, but it is worth a follow-up: the insert should go through an explicit
 `playlist_entries.insert()` with a computed `position` (e.g. current max + 1) and `added_by`,
 the way `seed_data.py` and the tests populate the table.
-
----
-
-## AI Usage
-
-I used an AI assistant (Claude) throughout this project. Below is specifically how it was
-used during **codebase navigation and debugging**, not only for writing code.
-
-### Navigation — building a mental model before touching anything
-- **Explaining code I had already located.** Before editing `streak_service.py` I had the
-  AI walk through the module function-by-function (what `record_listening_event`,
-  `update_listening_streak`, and `get_streak` each do and how they connect). I did the same
-  for `get_playlist_songs`. This was the reliable use of AI — explaining code I had already
-  opened and pointed it at, not asking it to find bugs blind.
-- **Mapping the layers and tracing a data flow.** I asked it to map the `services/` layer
-  and trace "how a song gets into a feed," which established the routes → services → models
-  structure. That mental model is what let me jump straight to the right service file for
-  each issue instead of reading the whole repo. (I also had it write the codebase map in
-  section 1–3 of this doc.)
-- **Locating files** with directory listings and `find`/`grep` rather than guessing paths.
-
-### Debugging — reproduce first, verify diagnoses by reading
-- **Establishing a red baseline.** I ran `pytest tests/` up front. This confirmed which
-  issues had failing tests (#1, #5) and surfaced a non-obvious fact: **#3's test already
-  passes**, because the legacy `db.session.query()` API auto-dedups entity rows. That
-  finding directly changed which three bugs I chose.
-- **Writing isolated reproduction scripts.** For each bug I reproduced the reported
-  behavior before writing any fix. I used in-memory SQLite databases with controlled inputs
-  for #1 (fixed Saturday/Sunday `datetime`s so I controlled the weekday) and #4 (a sharer +
-  a friend), and read-only queries against the real seeded DB for #5 (comparing the
-  `playlist_entries` row count to what `get_playlist_songs` returned). I also queried the
-  seed data directly to get real user/song/playlist IDs.
-- **Tracing symptom → root cause by reading the call chain**, then using AI to explain the
-  suspect code — but confirming the diagnosis myself by reading the function and re-running
-  the reproduction. A useful move here was asking the AI to compare two *sibling* functions
-  (`add_to_playlist` vs `rate_song`) to spot the structural difference; that made the
-  missing `create_notification` call in #4 obvious. I treated AI explanations as leads to
-  verify, not conclusions — consistent with the guidance that AI is unreliable at
-  diagnosing bugs without full context.
-- **Regression checking.** After each fix I re-ran the boundary cases on both sides
-  (e.g. empty vs. full playlist; consecutive vs. skipped day) and the full suite, and wrote
-  the RCA entry while the fix was fresh.
-
-### Guardrails and corrections
-- I kept the AI honest about its **assumptions**: it initially treated docstrings as the
-  spec, so I reconciled its claims against the actual tests before trusting them.
-- The AI at one point **overstated a pattern** ("every route delegates to a service"); I
-  had it verify against the code and we corrected it — `get_user` queries the DB inline.
-  This is noted in section 3.
-- A **latent bug** (the `add_to_playlist` `position` `NOT NULL` crash) was found *because*
-  a reproduction script actually executed the code path, not from static reading — a good
-  argument for running code during debugging rather than reasoning about it alone.
-
-### What AI generated vs. what I directed
-AI generated the reproduction scripts, the new `tests/test_notifications.py`, this document,
-and the one-line-per-bug fix edits. I directed the investigation: which bugs to pursue, what
-"root cause" meant for each, and whether each diagnosis actually held up when the code ran.
